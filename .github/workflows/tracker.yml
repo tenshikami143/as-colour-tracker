@@ -2,11 +2,15 @@ name: AS Colour Inventory Tracker
 
 on:
   schedule:
-    # GitHub's scheduler is best-effort (it starts checks late and skips some), so we ask often.
-    # Each check is quick: the script looks at the schedule you set in the admin app and only does
-    # the real work once a day, at the first check after your chosen time.
+    # GitHub's own timer is best-effort (it starts checks late and skips most of them), so it is only a backup.
+    # The reliable timer is the Supabase one that starts this workflow every 10 minutes with mode=scheduled.
     - cron: '3,13,23,33,43,53 * * * *'
-  workflow_dispatch:      # "Run workflow" button here, or "Run now" in the admin app
+  workflow_dispatch:      # "Run workflow" button here, "Run now" in the admin app, and the Supabase timer
+    inputs:
+      mode:
+        description: "manual = run right now (ignores the schedule). scheduled = only run if a scheduled time is due."
+        required: false
+        default: "manual"
 
 concurrency:
   group: as-colour-tracker
@@ -38,8 +42,8 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-          # A manual run (button) ignores the schedule and the pause switch
-          FORCE_RUN: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
+          # A manual run (button or Run now) ignores the schedule and the pause switch; mode=scheduled respects them
+          FORCE_RUN: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.mode != 'scheduled') && '1' || '0' }}
         run: python tracker.py
 
       # Safety net: if anything failed and the script didn't already post its own alert
