@@ -135,7 +135,8 @@ LOW_STOCK_THRESHOLD = 25
 SEND_ALL_CLEAR = True
 RUN_TZ = timezone.utc          # time zone used for the date in the Discord report
 MAX_REPORT_MESSAGES = 15       # safety cap on Discord messages per run
-MAX_ATTEMPTS_PER_DAY = 3  # a failing run is retried at the next hourly check, up to this many times a day
+MAX_ATTEMPTS_PER_DAY = 3  # a failing run is retried, up to this many times a day
+RETRY_SPACING_MINUTES = 30  # ...but never more often than this (the limits apply to each scheduled time)
 
 # If more than this share of variants come back without a stock number, treat the scan as broken
 MAX_NO_DATA_RATIO = 0.5
@@ -599,6 +600,59 @@ def parse_run_time(value):
         return dtime(9, 0)
 
 
+def parse_run_times(value):
+    """'06:00' or '06:00,14:00' -> sorted list of times. Anything unreadable falls back to 09:00."""
+    times = set()
+    for part in str(value or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            hh, mm = part.split(":")[:2]
+            times.add(dtime(int(hh), int(mm)))
+        except Exception:
+            continue
+    return sorted(times) or [dtime(9, 0)]
+
+
+def parse_iso(value):
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def todays_slots(settings, now_utc):
+    tz = get_timezone(settings)
+    now_local = now_utc.astimezone(tz)
+    return now_local, [datetime.combine(now_local.date(), t, tzinfo=tz) for t in parse_run_times(settings.get("run_time"))]
+
+
+def last_scheduled_time(settings):
+    """When the last successful scheduled run happened (UTC), or None."""
+    last = parse_iso(settings.get("last_scheduled_at"))
+    if last:
+        return last
+    # Older versions only saved the date: treat every time slot on that date as already served
+    day = str(settings.get("last_run_date") or "")
+    if day:
+        try:
+            end_of_day = datetime.fromisoformat(day + "T23:59:59").replace(tzinfo=get_timezone(settings))
+            return end_of_day.astimezone(timezone.utc)
+        except ValueError:
+            return None
+    return None
+
+
+def due_slot(settings, now_utc):
+    """The most recent scheduled time today that has passed and hasn't been served by a successful scheduled run, or None."""
+    now_local, slots = todays_slots(settings, now_utc)
+    last = last_scheduled_time(settings)
+    due = [slot for slot in slots if slot <= now_local and (last is None or last < slot)]
+    return max(due) if due else None
+
+
 def should_run_now(settings, now_utc=None):
     """Returns (run_it, reason)."""
     now_utc = now_utc or datetime.now(timezone.utc)
@@ -614,21 +668,25 @@ def should_run_now(settings, now_utc=None):
     if str(settings.get("paused", "false")).strip().lower() == "true":
         return False, "the tracker is paused"
 
-    tz = get_timezone(settings)
-    now_local = now_utc.astimezone(tz)
-    today = now_local.date().isoformat()
+    slot = due_slot(settings, now_utc)
+    if slot is None:
+        now_local, slots = todays_slots(settings, now_utc)
+        upcoming = [x for x in slots if x > now_local]
+        if upcoming:
+            return False, f"next scheduled run is {upcoming[0].strftime('%H:%M')} ({get_timezone(settings)}), it is {now_local.strftime('%H:%M')}"
+        return False, "all of today's scheduled runs are done"
 
-    if settings.get("last_run_date") == today:
-        return False, f"already ran today ({today})"
+    # Retry rules apply per scheduled time, so the afternoon run gets its own attempts
+    if settings.get("attempt_slot") == slot.isoformat():
+        if (to_int(settings.get("attempts")) or 0) >= MAX_ATTEMPTS_PER_DAY:
+            return False, f"already tried {MAX_ATTEMPTS_PER_DAY} times for the {slot.strftime('%H:%M')} run"
+        last_attempt = parse_iso(settings.get("attempt_at"))
+        if last_attempt:
+            minutes_ago = (now_utc - last_attempt).total_seconds() / 60
+            if minutes_ago < RETRY_SPACING_MINUTES:
+                return False, f"the last attempt was {int(minutes_ago)} minutes ago, waiting before trying again"
 
-    if settings.get("attempt_date") == today and (to_int(settings.get("attempts")) or 0) >= MAX_ATTEMPTS_PER_DAY:
-        return False, f"already tried {MAX_ATTEMPTS_PER_DAY} times today"
-
-    run_time = parse_run_time(settings.get("run_time"))
-    if now_local.time() < run_time:
-        return False, f"scheduled for {run_time.strftime('%H:%M')} ({tz}), it is {now_local.strftime('%H:%M')}"
-
-    return True, "today's scheduled run is due"
+    return True, f"the {slot.strftime('%H:%M')} scheduled run is due"
 
 
 def apply_settings(settings):
@@ -641,11 +699,13 @@ def apply_settings(settings):
 
 def record_attempt(settings, now_utc=None):
     now_utc = now_utc or datetime.now(timezone.utc)
-    today = now_utc.astimezone(get_timezone(settings)).date().isoformat()
-    attempts = (to_int(settings.get("attempts")) or 0) + 1 if settings.get("attempt_date") == today else 1
+    slot = due_slot(settings, now_utc)
+    slot_key = slot.isoformat() if slot else ""
+    attempts = (to_int(settings.get("attempts")) or 0) + 1 if settings.get("attempt_slot") == slot_key else 1
     try:
-        set_setting("attempt_date", today)
+        set_setting("attempt_slot", slot_key)
         set_setting("attempts", attempts)
+        set_setting("attempt_at", now_utc.isoformat())
     except Exception as e:
         print(f"Could not record the attempt: {e}")
 
@@ -658,6 +718,7 @@ def record_result(settings, summary, now_utc=None):
         set_setting("last_run_status", "failed" if FAILED else "ok")
         set_setting("last_run_summary", summary or ("The run failed - see the Discord alert / Action log" if FAILED else ""))
         if not FAILED and not FORCE_RUN:
+            set_setting("last_scheduled_at", now_utc.isoformat())
             set_setting("last_run_date", now_utc.astimezone(get_timezone(settings)).date().isoformat())
     except Exception as e:
         print(f"Could not record the run result: {e}")
