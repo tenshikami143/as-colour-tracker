@@ -63,6 +63,39 @@ def parse_run_time(value):
         return dtime(9, 0)
 
 
+def parse_run_times(value):
+    """'06:00' or '06:00,14:00' -> sorted list of times (falls back to 09:00)."""
+    times = set()
+    for part in str(value or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            hh, mm = part.split(":")[:2]
+            times.add(dtime(int(hh), int(mm)))
+        except Exception:
+            continue
+    return sorted(times) or [dtime(9, 0)]
+
+
+def last_scheduled_time(settings, tz):
+    """When the last successful scheduled run happened, or None. Older settings only stored the date."""
+    raw = settings.get("last_scheduled_at")
+    if raw:
+        try:
+            parsed = datetime.fromisoformat(str(raw))
+            return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    day = str(settings.get("last_run_date") or "")
+    if day:
+        try:
+            return datetime.fromisoformat(day + "T23:59:59").replace(tzinfo=tz)
+        except ValueError:
+            return None
+    return None
+
+
 def get_tz(name):
     try:
         return ZoneInfo((name or "UTC").strip())
@@ -149,16 +182,14 @@ def next_run_text(settings, now_utc=None):
         return "Paused - scheduled runs are skipped until you switch it back on."
     tz = get_tz(settings.get("timezone"))
     now_local = now_utc.astimezone(tz)
-    run_time = parse_run_time(settings.get("run_time"))
-    today = now_local.date()
-    if settings.get("last_run_date") == today.isoformat():
-        day = today + timedelta(days=1)
-    elif now_local.time() >= run_time:
-        return "Due now - it will run at the next hourly check."
-    else:
-        day = today
-    when = datetime.combine(day, run_time, tzinfo=tz)
-    return f"{when:%a %d %b at %H:%M} ({tz}) - or shortly after, the check happens hourly."
+    times = parse_run_times(settings.get("run_time"))
+    slots = [datetime.combine(now_local.date(), t, tzinfo=tz) for t in times]
+    last = last_scheduled_time(settings, tz)
+    if any(slot <= now_local and (last is None or last < slot) for slot in slots):
+        return "Due now - it will run at the next check (every 10 minutes)."
+    upcoming = [slot for slot in slots if slot > now_local]
+    when = upcoming[0] if upcoming else datetime.combine(now_local.date() + timedelta(days=1), times[0], tzinfo=tz)
+    return f"{when:%a %d %b at %H:%M} ({tz}) - or shortly after (the tracker checks every 10 minutes)."
 
 
 # ---------------------------------------------------------------------------
@@ -597,7 +628,9 @@ def render_watchlist(inv):
 
 def render_schedule(settings):
     st.subheader("Schedule & alerts")
-    st.caption("The tracker wakes up every hour and does the real work once a day, at the first check after the time you choose.")
+    st.caption("The tracker checks every 10 minutes and does the real work at the time(s) you choose, once or twice a day, at the first check "
+               "after each time. GitHub sometimes starts checks late, so a report can arrive a little after. "
+               "Each report lists what changed since the previous run.")
 
     tz_options = list(TIMEZONES)
     current_tz = settings.get("timezone") or "Asia/Manila"
@@ -605,28 +638,32 @@ def render_schedule(settings):
         tz_options.insert(0, current_tz)
 
     with st.form("schedule"):
-        run_time = st.time_input("Run once a day at", value=parse_run_time(settings.get("run_time")), step=3600)
+        times = parse_run_times(settings.get("run_time"))
+        run_time = st.time_input("First run of the day at", value=times[0], step=900)
+        use_second = st.toggle("Also run a second time each day", value=len(times) > 1)
+        second_run = st.time_input("Second run at", value=times[1] if len(times) > 1 else dtime(14, 0), step=900)
         tz_name = st.selectbox("Time zone", tz_options, index=tz_options.index(current_tz))
         threshold = st.number_input("Low-stock threshold (alert when a size/colour drops below this)",
                                     min_value=0, max_value=100000, step=5, value=to_int(settings.get("low_stock_threshold"), 25))
         paused = st.toggle("Pause the scheduled runs", value=truthy(settings.get("paused", "false")))
-        all_clear = st.toggle("Post an 'all clear' message when nothing is low", value=truthy(settings.get("send_all_clear", "true")))
+        all_clear = st.toggle("Post an 'all clear' message when nothing changed", value=truthy(settings.get("send_all_clear", "true")))
         saved = st.form_submit_button("💾 Save settings")
 
     if saved:
+        chosen = sorted({run_time, second_run}) if use_second else [run_time]
         save_settings({
-            "run_time": run_time.strftime("%H:%M"),
+            "run_time": ",".join(t.strftime("%H:%M") for t in chosen),
             "timezone": tz_name,
             "low_stock_threshold": int(threshold),
             "paused": "true" if paused else "false",
             "send_all_clear": "true" if all_clear else "false",
         })
-        flash("success", "Settings saved. They apply from the next hourly check.")
+        flash("success", "Settings saved. They apply from the next check.")
         st.rerun()
 
     st.info(f"**Next scheduled run:** {next_run_text(settings)}")
-    st.caption("Tips: if you pick a time that has already passed today and the tracker hasn't run yet, it runs at the next hourly check. "
-               "A failed run is retried at each hourly check, up to 3 times a day. 'Run now' on the Dashboard ignores the schedule and the pause switch.")
+    st.caption("Tips: if you pick a time that has already passed today and the tracker hasn't run yet, it runs at the next check. "
+               "A failed run is retried about every 30 minutes, up to 3 times for each scheduled time. 'Run now' on the Dashboard ignores the schedule and the pause switch.")
 
 
 def render_stock(inv, threshold):
